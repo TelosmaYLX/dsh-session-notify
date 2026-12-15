@@ -369,7 +369,7 @@ check('samePlanValue：标量按值比较', clientFns.samePlanValue(0.35, 0.35) 
 // -------------------------------------------------------- 5. 接线检查
 group('5 client.js：接线检查')
 const wire = [
-  ['notifyUser 播放提示音（带音量 + 最长时长）', /if \(media && media\.audioData\) playAlertSound\(media\.audioData, media\.volume, media\.maxDuration\)/],
+  ['notifyUser 播放提示音（带音量 + 最长时长）', /playAlertSound\(media\.audioData, media\.volume, media\.maxDuration, send\)/],
   ['mediaOf 读取 audios', /var aus = st\.value\.audios/],
   ['mediaOf 带上 maxDuration', /function mediaOf\(kind, volume\) \{[\s\S]{0,400}maxDuration: currentMaxDuration\(\)/],
   ['currentMaxDuration 读设置文档', /var v = snap && snap\.value \? snap\.value\.maxDuration : undefined/],
@@ -414,7 +414,6 @@ const wire = [
   ['编辑器 onChange 剥除重复标签', /var next = dedupeAudioTag\(tpl\)/],
   ['音频文件选择器', /function pickReasonAudio\(field\)/],
   ['音量经 GainNode 施加', /gain\.gain\.value = vol/],
-  ['音量 0 = 静音短路', /if \(vol === 0\) \{ log\('alert sound skipped \(volume 0\)'\); return \}/],
   ['解码结果缓存', /audioBufCache\.set\(dataUri, buf\)/],
   ['卸载释放音频资源', /audioBufCache\.clear\(\)[\s\S]{0,120}audioCtx = null/],
   ['手势内解锁音频上下文', /function unlockAudio\(\)/],
@@ -794,6 +793,36 @@ group('6b 音量设置生效（试听按当前音量）')
   check('试听播放的正是该状态已设置的提示音', el.h.previews[0] && el.h.previews[0].src === AUDIO_URI, JSON.stringify(el.h.previews))
 }
 
+{
+  const value = { ...structuredClone(baseValue), globalAudio: '' }
+  const h = buildHarness(value, false)
+  const buttons = () => {
+    h.React.__store.idx = 0
+    return flatten(h.Card({})).filter(n => n.type === 'button')
+  }
+  const button = text => buttons().find(n => n.children[0] === text)
+  const saveDraft = async () => {
+    button('保存').props.onClick()
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  button('预设提示音').props.onClick()
+  check('预设提示音仅改草稿，默认静音', !value.globalAudio && button('✓ 预设提示音')?.props['aria-pressed'])
+  buttons().find(n => n.props.title === '试听该提示音').props.onClick()
+  await saveDraft()
+  check('全局预设保存的音频与试听一致', value.globalAudio.startsWith('data:audio/mpeg;base64,') && h.previews[0]?.src === value.globalAudio)
+  const sound = value.globalAudio
+  button('清除').props.onClick()
+  await saveDraft()
+  check('清除预设可恢复静音', value.globalAudio === '')
+  h.React.__store.idx = 0
+  const completedRow = flatten(h.Card({})).find(n => n.props.key === 'tpl-completed')
+  flatten(completedRow).find(n => n.props.title === '在光标处插入信息').props.onClick()
+  button('＋ 预设提示音').props.onClick()
+  check('同一状态不可重复插入预设音频', button('＋ 预设提示音')?.props.disabled)
+  await saveDraft()
+  check('完成状态单独保存预设和音频标签', value.templates.completed === '{audio}' && value.audios.completed === sound && !value.globalAudio)
+}
+
 // ---------------------------------- 6c. 只写变化字段（优化 A）
 group('6c 保存只写变化字段')
 {
@@ -845,7 +874,7 @@ group('6c 保存只写变化字段')
 }
 // ------------------------------------------------------------ 7. 播放链路
 group('7 完成推送：提示音播放链路')
-function loadClient(timers = globalThis) {
+function loadClient(timers = globalThis, platform = {}) {
   const plays = []
   const stops = []
   const ramps = [] // 增益自动化：{ type: 'set'|'ramp', value, at }
@@ -908,8 +937,8 @@ function loadClient(timers = globalThis) {
     (id) => { throw new Error('no module: ' + id) },
     { log() {}, warn() {}, error() {} },
     doc, (fn) => fn(),
-    FakeAudio,
-    undefined,
+    platform.Audio || FakeAudio,
+    platform.Notification,
     timers.setTimeout, timers.clearTimeout,
   )
   return { mod, plays, stops, ramps, toasts, toastEls, win, decode: () => decodeCalls, decodedLens: () => decodedLens.slice() }
@@ -1019,7 +1048,7 @@ const TAG_YES = { image: false, icon: false, audio: true }
 // ------------------------------------------- 7c. seq 投影驱动（无上下文注入）
 group('7c 完成通知新链路：seq 投影触发 / 客户端渲染 / 去重与兼容')
 function mountProjectedClient(settings, opts = {}) {
-  const h = loadClient(opts.timers)
+  const h = loadClient(opts.timers, opts)
   const pv = Object.assign(completionPV(-1), opts.initialPV || {})
   const session = {
     id: 'sess-1', displayTitle: 'Demo', title: 'Demo', running: true, cwd: 'F:\\tmp',
@@ -1048,6 +1077,42 @@ function mountProjectedClient(settings, opts = {}) {
   })
   listener() // 首次仅建立基线
   return { h, pv, session, snapshot, value, fire: () => listener(), lastToast: () => h.toastEls.length ? { title: h.toastEls[h.toastEls.length - 1].children[0].textContent, body: h.toastEls[h.toastEls.length - 1].children[1].textContent } : null }
+}
+{
+  for (const [label, sound, volume, backend, silent] of [
+    ['未设置时保留系统音', '', 0.6, 'web', false],
+    ['Web Audio 播放时静音横幅', AUDIO, 0.6, 'web', true],
+    ['音量为零时保持静音', AUDIO, 0, 'web', true],
+    ['音频元素成功播放时静音横幅', AUDIO, 0.6, 'element', true],
+    ['播放被拒时恢复系统音', AUDIO, 0.6, 'reject', false],
+    ['播放超时恢复系统音且迟到回调不重发', AUDIO, 0.6, 'timeout', false],
+  ]) {
+    const shown = []
+    let timeout, resolvePlay
+    const client = mountProjectedClient({ globalAudio: sound, volume }, {
+      pushMode: 'system',
+      Notification: class {
+        static permission = 'granted'
+        constructor(title, options) { shown.push(options) }
+      },
+      Audio: class {
+        pause() {}
+        play() {
+          if (backend === 'reject') return Promise.reject(new Error('blocked'))
+          if (backend === 'timeout') return new Promise(resolve => { resolvePlay = resolve })
+          return Promise.resolve()
+        }
+      },
+      timers: { setTimeout(fn, ms) { if (ms === 1200) timeout = fn }, clearTimeout() {} },
+    })
+    if (backend !== 'web') client.h.win.AudioContext = undefined
+    Object.assign(client.pv, completionPV(22))
+    client.fire()
+    if (backend === 'timeout') { timeout(); resolvePlay() }
+    await Promise.resolve()
+    check(label, shown.length === 1 && shown[0].silent === silent && !client.h.toasts.length)
+    if (volume === 0) check('音量 0 = 静音短路', client.h.plays.length === 0 && client.h.decode() === 0)
+  }
 }
 {
   const retries = new Set()
