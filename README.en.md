@@ -13,7 +13,7 @@
 [![DSH](https://img.shields.io/badge/DSH-Web%20Profile-4D6BFE)](https://www.npmjs.com/package/@telosmaylx/dsh-session-notify)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/TelosmaYLX/dsh-session-notify/pulls)
 
-At the end of every conversation turn, writes "completed / errored / blocked / hit the cap" along with duration and token usage into the session log, and pushes a browser system notification and an in-page toast (**channels are configurable separately for the unfocused and the focused window, each with an "Off" option**); **when the AI asks you a question or requests approval, it also alerts you immediately** — no need to watch the session page. Built-in 5 languages, 4 style presets (kaomoji / Felyne / Neko girl / DeepSeek-chan), a visual copy-template editor, and a custom preset library; cache hit rate and generation speed come from the official projections, consistent with the status bar.
+At the end of every conversation turn, derives "completed / errored / blocked / hit the cap" from native host events and pushes a browser system notification and an in-page toast (**channels are configurable separately for the unfocused and the focused window, each with an "Off" option**); **it writes no session log entry and injects nothing into model context**. **When the AI asks you a question or requests approval, it also alerts you immediately** — no need to watch the session page. Built-in 5 languages, 4 style presets (kaomoji / Felyne / Neko girl / DeepSeek-chan), a visual copy-template editor, and a custom preset library; cache hit rate and generation speed come from the official projections, consistent with the status bar.
 
 </div>
 
@@ -60,21 +60,23 @@ At the end of every conversation turn, writes "completed / errored / blocked / h
 
 </div>
 
-### Three-Channel Notifications, None Missed
+### Two-Channel Notifications, None Missed
 
 | Channel | Form | Description |
 | --- | --- | --- |
-| In-session system message | Collapsible hint line | When each turn ends, appends the end reason, duration and usage as a plugin-sourced system message into the session log, persisted with the JSONL, and still visible after restoring or replaying the session. |
 | Browser system notification | Web Notification | Native popup. Each completion event uses an independent `tag` (`dsh-session-notify:<timestamp>`), so it neither replaces the previous one nor collapses into a single grouped entry; clicking the notification focuses back to the window. |
 | In-page toast | Floating popup at the bottom-right | The always-shown fallback channel: still gives visible feedback when system notifications are silently suppressed by the platform, permission is denied, or the environment does not support them. At most 3 on screen at once (oldest removed when exceeded), auto-dismisses after 10 seconds, click to close. |
 
 > [!NOTE]
-> The latter two channels are **routed by the window focus state**: the settings panel has one dropdown for "Unfocused" and one for "Focused", each offering `System + in-page` / `System only` / `In-page only` / `Off`. The window counts as unfocused when `document.visibilityState === 'hidden'` or `!document.hasFocus()` — that is, when the tab is switched away, the window is minimized, or you click elsewhere, the "Unfocused" route applies.
+> The two channels are **routed by the window focus state**: the settings panel has one dropdown for "Unfocused" and one for "Focused", each offering `System + in-page` / `System only` / `In-page only` / `Off`. The window counts as unfocused when `document.visibilityState === 'hidden'` or `!document.hasFocus()` — that is, when the tab is switched away, the window is minimized, or you click elsewhere, the "Unfocused" route applies.
+>
+> **No system hint row is appended to the conversation anymore**: reminders use browser notifications / in-page toast / sound only. The completion projection is a model-invisible read model, so it never enters later model context, consumes no input tokens, and leaves KV Cache untouched.
 
 ### Full Coverage of Background Sessions
 
-- The host maintains a "most recent notification body" session projection unit (key = `session-complete-notify`) for all sessions, including background ones whose windows aren't open, so the pushed body is consistent across sessions and does not depend on you happening to have that window open.
-- The client observes the `running` flag of all sessions from the session list snapshot; a `true → false` edge triggers a push, following the same strategy as the official sidebar reminders (the first observation only records a baseline; sessions already idle are not back-filled).
+- The host maintains a read-only completion projection (key = `session-complete-notify`) for all sessions, including background ones whose windows aren't open. It folds existing `turn/start`, `assistant/message`, `turn/end`, and `session/title` events into raw completion facts; **no session message is written**.
+- Each `turn/end` uses its event sequence number `seq` as a one-shot notification token. The client baselines the projection on first sight and notifies once when `seq` changes, with no duplicate from repeated snapshots or the `running` edge.
+- The client renders title/body/media tags from the saved settings. `{cache}` and `{tps}` come from the official `tokenUsage`/`sessionStats` projections, falling back to per-turn usage estimates when absent.
 
 ### Instant Question Alerts
 
@@ -105,12 +107,12 @@ At the end of every conversation turn, writes "completed / errored / blocked / h
 
 ### Engineering Quality
 
-- **Responds only to live events**: resume and replay do not replay old notifications; loading a session does not spam the screen.
-- **Self-immune to loops**: the message type the plugin appends (`user/message`) is disjoint from its own listen target (`turn/*`).
-- **Zero external dependencies**: the host plane has zero bare imports; UserMessage is constructed manually per the `dsh-llm` `createUserMessage` contract; the pure logic layer (`lib/core.js`) has zero dependencies and can be tested independently.
+- **Responds only to live events**: the first observation only records a projection baseline; resume, replay, or loading history never replays old notifications.
+- **No model-context injection**: the host no longer calls `session.append('user/message')`; the completion projection lives only in the read model and notification path. The model never sees the reminder, and history/KV Cache remain untouched.
+- **Zero external imports**: the host plane has no bare `@deepseek-ai/*` imports; runtime dependencies resolve from the profile via `createRequire`. The pure logic layer (`lib/core.js`) has zero dependencies and can be tested independently.
 - **Cordis effect discipline**: the retry timer is wrapped in `ctx.effect()` and returns a `clearTimeout` disposer; the registration is automatically revoked when the fiber unloads, making HMR hot reload safe.
 - **Installs and mounts in one step**: declares the official `dsh.bundle` manifest; a single `dsh plugin add` command installs it and it works, no hand-written patch needed.
-- **Zero-dependency self-test**: `npm run selftest` runs `scripts/selftest.mjs` — host schema and sanitize, client pure logic and wiring, settings-panel render smoke, alert-sound playback chain, and README × 5 consistency, all as executable assertions; must be run before releasing.
+- **Zero-dependency self-test**: `npm run selftest` runs `scripts/selftest.mjs` — host schema/sanitize, projection fold/schema/no-injection contracts, client seq triggering/dedupe/rendering, settings-panel render smoke, alert-sound playback chain, and README × 5 consistency, all as executable assertions; must be run before releasing.
 
 ---
 
@@ -212,28 +214,28 @@ The plugin implements complete lifecycle teardown (Cordis effect discipline); on
 
 | Plane | Automatically released resources |
 | --- | --- |
-| host | `session/event` event subscription, settings namespace, session projection units, settings-registration retry timer (wrapped in `ctx.effect`); sets an uninstalled flag to suppress already-scheduled microtask appends |
-| client | Session list subscription, poll timer for completion push bodies, `window.__dsch_notify_debug` debug hook (removed by reference to prevent closure leaks), in-page toast container DOM |
+| host | settings namespace, session projection units (completion/question/approval), settings-registration retry timer (wrapped in `ctx.effect`); the host writes no notification messages |
+| client | Session list subscription, legacy-host body polling timer, `window.__dsch_notify_debug` debug hook (removed by reference), in-page toast container DOM |
 
 ### Data Retained After Uninstall
 
 - **Settings configuration** (language, copy templates) remains in the settings document and is automatically restored after reinstalling;
 - **Custom presets** are stored in the browser `localStorage` (`dsh-scn-custom-presets`), still present after reinstalling;
-- System messages already appended to historical sessions and JSONL logs are **not** rolled back (they are part of the session data, with the same semantics as the official sidebar hints).
+- The new version writes no session entries; system messages appended by older versions remain in historical sessions and are **not** removed automatically.
 
 ---
 
 ## Quick Start
 
 1. Install by any of the methods above and refresh the page.
-2. Start any conversation turn and wait for it to end — a toast pops up in the bottom-right, a system notification appears in the browser, and a collapsible system hint line appears in the session log.
+2. Start any conversation turn and wait for it to end — a toast pops up in the bottom-right and a system notification appears according to your focus/unfocus channel settings; no reminder message is added to the session log or model context.
 3. The first time a completion event is received, the browser requests notification permission (asked only once per page); after granting, subsequent completions all get system notifications.
 4. Open **Settings → Plugins → Session Completion Notify**, switch languages, edit copy templates, and save presets. After saving, click "Click to Refresh" so both the host and client sides re-read, and the new configuration takes effect.
 
-Right after installation, a collapsible hint line like this appears in the session log:
+Example of the default Simplified Chinese body rendered by the client:
 
 ```text
-会话「重构登录模块」已完成（用时 1 分 12 秒，消耗 1,240 输入 / 3,560 输出）。
+会话「重构登录模块」已完成，请点击查看。
 ```
 
 > The default copy embeds the session-title token (`{title}`) after "Session"; when the session has no title, it automatically falls back to "Session completed".
@@ -255,7 +257,7 @@ When each conversation turn ends (`turn/end`), the end reason is checked; hittin
 | `max-tokens` | Reached the output token cap | Notify |
 | `interrupted` | Interrupted (an orphan-turn close marker back-filled by the persistence backend after crash recovery) | No notification (configurable) |
 
-**Subagent sessions are skipped by default** (`header.origin === 'subagent'` or `delegationDepth > 0`) — subagents are orchestrated by their parent session, so per-turn notifications are noise; the skip can be disabled in the host configuration.
+**Subagent sessions are skipped by default** (`header.origin === 'subagent'` or `delegationDepth > 0`) — subagents are orchestrated by their parent session, so per-turn notifications are noise; the `skipSubagents` switch can be disabled in the settings panel.
 
 **Question alerts are a separate channel and do NOT go through the whitelist above**: when the AI calls `ask_user_question` and waits for your answer (a `tool/call` event), the alert fires immediately, and it becomes invalid once the `tool/result` returns. Questions are not written to the session log — they only pop a notification.
 
@@ -263,11 +265,14 @@ When each conversation turn ends (`turn/end`), the end reason is checked; hittin
 
 ### Where Does the Push Body Come From
 
-When the client observes a `running: true → false` edge in the session list, it pushes; the body is fetched with the following priority (polls for up to 6 seconds at 400ms intervals):
+**Current host — pure derived projection, no context injection:**
 
-1. **Host projection** (key = `session-complete-notify`) — available for every session; background sessions get the full text too;
-2. **The notice node in the session event window** (`kind=context` + `form=notice`) — for the session being viewed, available immediately after persistence;
-3. **Fallback** — "See the in-session system message for details" + workspace info (last segment of `cwd`).
+1. The host folds native events into the wire projection `session-complete-notify`. Its value is `{ seq, turn, kind, startedAt, endedAt, usage, error, title, subagent }`; `seq` is the `turn/end` event sequence (initial value `-1`).
+2. The client watches that projection in the session-list snapshot. The first sight of a session records a `seenNotices.set(sessionId, seq)` baseline; a later changed `seq >= 0` triggers one push. No `running` edge is needed, and neither repeated snapshots nor the `running` edge can duplicate it.
+3. The client renders title/body/media tags using the saved settings; `{cache}` and `{tps}` prefer the official `tokenUsage`/`sessionStats` projections. Media switches `{audio}`/`{image}`/`{icon}` are evaluated from the effective template.
+4. `notifyUser` sends the Web Notification or in-page toast and plays the chosen alert sound.
+
+**Legacy-host compatibility** (no `seq` token, or projection not yet delivered): the client still observes `running: true → false`, polling legacy rendered projections or notice nodes in the event window for up to 6 seconds. If the new projection arrives while waiting, the legacy path is cancelled immediately to avoid duplicates. Without a body it falls back to workspace info plus "Session ended. Click to view."; it no longer claims there is an in-session system message.
 
 Question alerts take their body from the host projection as well (key = `session-complete-notify-question`, with the title and body already rendered by the host); on older hosts without that projection, the client assembles the title and `{question}` text itself as a fallback.
 
@@ -373,7 +378,7 @@ Each end reason has its own template input; **the token is the switch** — the 
 | `{question}` | **Question-row-only placeholder**: replaced with the AI's actual question text when sent; integrated with the "＋ Insert info" menu (pick the "Question" token, or just type it — both render as a chip); only available in the question channel, inserted in other reason rows it is replaced with an empty string (no literal leak) | `Should I continue generating the report?` |
 | `{label}` | Deprecated — automatically stripped at render time; old templates remain compatible (the option has been removed from the insert menu) | — |
 
-An empty template uses the built-in default copy (the uniform "Session "{title}" <state>. Click to view." phrasing; duration and usage are not included). The collapsible row's `summary` shares the same source as the body (the rendered result is truncated to 120 characters) — users who only look at the collapsible row still see the real title, duration and usage.
+An empty template uses the built-in default copy (the uniform "Session "{title}" <state>. Click to view." phrasing; duration and usage are not included). Reminders are shown only as browser notifications / in-page toasts; no in-session collapsible row or `summary` is produced.
 
 ### Preset System
 
@@ -404,37 +409,37 @@ An empty template uses the built-in default copy (the uniform "Session "{title}"
 
 ## How It Works
 
-The plugin is split into a **host plane** (Node) and a **client plane** (browser), bridged by the session log (JSONL) and official session projections:
+The plugin is split into a **host plane** (Node) and a **client plane** (browser), bridged only by the read-only wire values of the official session projections:
 
 ```text
 ┌─────────────────── 宿主平面（lib/index.js，Node）──────────────────┐
 │                                                                     │
-│  session/event 火线                                                 │
-│   ├─ turn/start        → tracker 起表（key: sessionId:turn）        │
+│  sessionProjections（纯同步折叠原生事件，模型不可见）               │
+│   ├─ turn/start        → active = { turn, startedAt, usage: null }  │
 │   ├─ assistant/message → 累加该轮 token 用量                        │
-│   ├─ tool/call         → ask_user_question？写提问投影（标题+正文） │
-│   └─ turn/end          → reason.kind ∈ reasons ？                   │
-│                            ├─ 子代理会话？跳过                       │
-│                            ├─ 读官方投影：cache / tps / title        │
-│                            ├─ 按语言+模板构建通知（summary ≤120 字） │
-│                            └─ queueMicrotask 追加系统消息            │
-│                                 （避开 append 重入窗口）             │
+│   ├─ session/title     → 更新标题快照                               │
+│   ├─ tool/call         → ask_user_question？更新提问投影            │
+│   └─ turn/end          → reason.kind ∈ reasons ？更新 notice        │
+│                            { seq(=event.seq), turn, kind,           │
+│                              startedAt, endedAt, usage, error,     │
+│                              title, subagent }                      │
+│                            （不调用 session.append；无模型上下文）  │
 │                                                                     │
 │  settings.register   → 官方「设置 → 插件」命名空间（失败退避重试）   │
-│  sessionProjections  → 注册投影单元（key=session-complete-notify）  │
-│                        + 提问投影（key=session-complete-notify-     │
-│                          question，等待回答期间持续推送）            │
+│  sessionProjections  → 完成投影 key=session-complete-notify (v4)    │
+│                        + 提问/审批投影（均无会话日志写入）           │
 └──────────────────────────────┬──────────────────────────────────────┘
-                               │ user/message (source: plugin, form: notice)
-                               ▼  JSONL 持久化 + 投影推送
+                               │ wire projection（seq 令牌 + 原始完成事实）
+                               ▼  列表快照 / 投影变更流（模型不可见）
 ┌─────────────────── 客户端平面（lib/client.js，浏览器）──────────────┐
 │                                                                     │
-│  会话列表订阅：running true → false 边沿 → pushCompletion            │
-│   ├─ 取正文：投影 → 事件窗口 notice → 降级（轮询 ≤6s）               │
+│  会话列表订阅：新完成投影 seq 变化（首次只建基线去重）               │
+│   ├─ COMPLETION_RENDER：当前设置 + 标题 + 官方缓存率/tok/s → 文案    │
+│   ├─ 媒体标签 → 按原因图片/图标/提示音（标签开关）                   │
 │   ├─ Web Notification（独立 tag，点击聚焦）                          │
 │   └─ 页内 toast（永远展示，≤3 条，10s 自动消失）                     │
-│  提问投影轮询（key=session-complete-notify-question）：              │
-│   有值 → 立即弹提醒（标题+正文），无值清空                            │
+│  老宿主无 seq → running true→false 兼容路径（新投影到达即取消）      │
+│  提问/审批投影同样直接驱动提醒，不写会话日志                         │
 │                                                                     │
 │  slots.inject('settings.plugin.item') → 设置卡片（预设/语言/模板）   │
 └─────────────────────────────────────────────────────────────────────┘
@@ -442,13 +447,14 @@ The plugin is split into a **host plane** (Node) and a **client plane** (browser
 
 ### Key Design Decisions
 
-- **No replay**: only live events are processed; resume and replay do not back-fill historical notifications.
-- **No self-loop**: the plugin appends `user/message` and only listens to `turn/*`; the event types are disjoint.
-- **Zero external imports**: the plugin is loaded from the repository directory by realpath, and `@deepseek-ai/*` cannot be bare-resolved — the host plane uses `createRequire` to anchor the profile's shared dependency hub (`.dsh/profiles/node_modules`) for `schemastery` (settings schema) and `zod` (projection schema); UserMessage is constructed manually per the `dsh-llm` contract (`id = crypto.randomUUID()`, deep-freeze done by the adopt-snapshot stage of `session.append`).
-- **Append reentrancy avoidance**: the `session/event` observer callback runs within the publish boundary of the append fired on `turn/end` (dsh-session sets `entry.appending` before dispatch and resets it in `finally`), so a synchronous append would be rejected — therefore it is deferred to `queueMicrotask` (the microtask runs only after this synchronous stack, including the `finally` reset).
+- **No replay**: projection rebuilds only establish a current baseline; the client never pops for a session/seq it has not processed, only for subsequent new `seq` values.
+- **No context injection**: completion notifications write no `user/message` or any other surface event. The projection is read-model state only; tools, system prompts, conversation history and KV Cache are unaffected.
+- **Pure fold + client rendering**: `foldCompletionState` depends only on events and the native `reasons` whitelist and returns plain JSON. Title/body/media rendering happens in the client using current settings and the official `tokenUsage`/`sessionStats` projections.
+- **Zero external imports**: the host plane resolves `schemastery` and `zod` through `createRequire` anchored to the profile hub, with fallbacks for profiles that hoist dependencies elsewhere.
 - **Effect discipline**: the settings-registration backoff retry timer is wrapped in `ctx.effect()` and returns a `clearTimeout` disposer — if the plugin is uninstalled or hot-reloaded within the retry window, the timer is torn down with the fiber and never registers against a released ctx (in very old environments without the `ctx.effect` API, it degrades to a bare timer plus a ctx-torn-down guard catch).
-- **HMR safe**: the `core.js` import carries `?v=1` cache busting (HMR reload is keyed by URL); if settings registration hits a hot-reload race (duplicate), it automatically backs off and retries (up to 8 times, interval `400ms × attempts`).
-- **Dual-track projection registration**: prefers `ctx.root.get('sessionProjections')` (the instance closest to the host root), falling back to the injection instance when unavailable; if registered only into the injection instance, the client may not read the projection unit and the push body takes the fallback path — best-effort, does not affect in-session system messages.
+- **HMR safe**: the `core.js` import carries `?v=2` cache busting; settings registration backs off and retries up to 8 times (`400ms × attempts`).
+- **Dual-track projection registration**: prefers `ctx.root.get('sessionProjections')`, falling back to the injection instance. If the client cannot read the projection, only the legacy running-edge generic fallback remains; no session log entry is ever written.
+- **Legacy projection compatibility**: completion projection `stateVersion=4`; old rendered values without `seq` are rejected by the new view schema and refolded from the log. The client still understands old-host payloads and cancels legacy polling when the new projection arrives.
 
 ---
 
@@ -515,10 +521,11 @@ node scripts/verify-notice.mjs <session.jsonl.zstd>
 
 | Entry point | Content |
 | --- | --- |
-| `~/.dsh/session-complete-notify.log` | Host diagnostic log: settings registration, retries and failures, projection registration, append-failure stacks |
+| `~/.dsh/session-complete-notify.log` | Host diagnostic log: settings registration, retries/failures, projection registration (new host logs `canonical-events, stateVersion=4`) |
 | Browser console `[dsh-session-notify-client]` | Client log: permission state, notification display, settings save |
-| `window.__dsch_notify_debug.readNotice(id)` | Manually read the latest notification body of a given session |
-| `window.__dsch_notify_debug.snapshotDebug(id)` | Session tail node types + notice count + most recent body (first 200 chars) |
+| `window.__dsch_notify_debug.renderCompletion(pv, session, official)` | Render one raw completion payload with the saved settings (JSON: title/text/kind/tags) |
+| `window.__dsch_notify_debug.completionDebug()` | Inspect each session's projection `seq`, processed `seenSeq`, and raw payload |
+| `window.__dsch_notify_debug.readNotice(id)` | Legacy hosts: read the old rendered projection/event-window notice |
 | `window.__dsch_notify_debug.alertAudio(action, src, volume, maxSeconds)` | Alert-sound probe: `play` / `stop` / `toggle` / `state`, returns the currently playing source ('' = not playing) |
 
 ---
@@ -549,7 +556,14 @@ Yes. When the AI calls `ask_user_question` and waits for your answer, the host i
 <details>
 <summary><b>Do background sessions (with no window open) also get pushed?</b></summary>
 
-Yes. The client observes the `running` edges of all sessions from the session list snapshot; the body prefers the host projection — the host maintains a projection unit for all sessions (including background ones), so the pushed body is consistent across sessions. When the projection is unavailable, it falls back to the event window or workspace info.
+Yes. The host maintains a read-only completion projection for all sessions (including background ones). The client watches `seq` changes in the session-list snapshot and renders the copy with current settings. Older hosts without `seq` keep the `running`-edge fallback; without usable data it degrades to workspace info.
+
+</details>
+
+<details>
+<summary><b>Will reminders appear in the conversation or enter model context?</b></summary>
+
+No. The new version only updates a read model in the official session projection. It writes no `user/message`, `system/message`, or other session event, so model requests never contain the reminder text and pay no extra input tokens or KV Cache changes. System messages appended by older versions remain in historical session logs; they are not deleted automatically.
 
 </details>
 
@@ -570,7 +584,7 @@ They come from the official `sessionProjections` (`tokenUsage`, `sessionStats`),
 <details>
 <summary><b>What if the error message in the notification body is too long or has line breaks?</b></summary>
 
-Both the summary line (collapsible row) and error details are single-lined and truncated: summary 120 chars, template `{error}` 80 chars, default-copy error details 40 chars; overlong text ends with an ellipsis.
+Error details are single-lined and truncated: template `{error}` at 80 characters, default-copy details at 40 characters; overlong text ends with an ellipsis.
 
 </details>
 

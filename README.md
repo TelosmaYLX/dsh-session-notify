@@ -13,7 +13,7 @@
 [![DSH](https://img.shields.io/badge/DSH-Web%20Profile-4D6BFE)](https://www.npmjs.com/package/@telosmaylx/dsh-session-notify)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/TelosmaYLX/dsh-session-notify/pulls)
 
-每轮对话结束时，把「已完成 / 出错 / 被阻塞 / 达到上限」连同用时、token 消耗写入会话日志，并推送浏览器系统通知与页内 toast（**窗口失焦 / 聚焦可分别指定通道，两路都含「不通知」**）；**AI 向你提问、请求审批时同样立即弹窗提醒**，不必守着会话页面。内置 5 种语言、4 套风格预设（颜文字 / 艾露猫 / 猫娘 / DeepSeek 娘）、可视化文案模板编辑器、自定义预设库，缓存命中率与生成速度取自官方投影，与状态栏同口径。
+每轮对话结束时，从宿主原生事件派生「已完成 / 出错 / 被阻塞 / 达到上限」的完成状态，连同用时、token 消耗推送浏览器系统通知与页内 toast（**窗口失焦 / 聚焦可分别指定通道，两路都含「不通知」**）；**不写会话日志、不注入模型上下文**。**AI 向你提问、请求审批时同样立即弹窗提醒**，不必守着会话页面。内置 5 种语言、4 套风格预设（颜文字 / 艾露猫 / 猫娘 / DeepSeek 娘）、可视化文案模板编辑器、自定义预设库，缓存命中率与生成速度取自官方投影，与状态栏同口径。
 
 </div>
 
@@ -60,21 +60,23 @@
 
 </div>
 
-### 三通道提醒，一条不漏
+### 双通道提醒，一条不漏
 
 | 通道 | 形式 | 说明 |
 | --- | --- | --- |
-| 会话内系统消息 | 可折叠提示行 | 每轮结束把结束原因与用时、消耗作为插件来源的系统消息追加进会话日志，随 JSONL 落盘，恢复或回放会话后依然可见。 |
 | 浏览器系统通知 | Web Notification | 原生弹窗。每次完成事件使用独立 `tag`（`dsh-session-notify:<timestamp>`），不与前一次互相替换，也不被折叠成一个分组条目；点击通知聚焦回窗口。 |
 | 页内 toast | 右下角浮动弹窗 | 永远展示的保底通道：系统通知被平台静默、权限拒绝或环境不支持时仍有可见反馈。同屏最多 3 条（超出移除最旧），10 秒自动消失，点击关闭。 |
 
 > [!NOTE]
-> 后两条通道**按窗口聚焦状态分流**：设置面板中「失焦时」「聚焦时」各有一个下拉，可选 `双通道` / `仅系统通知` / `仅页内提示` / `不通知`。判定失焦的条件是 `document.visibilityState === 'hidden'` 或 `!document.hasFocus()`，也就是标签页被切走、窗口被最小化或点到别处时，走「失焦时」那一路。
+> 两条通道**按窗口聚焦状态分流**：设置面板中「失焦时」「聚焦时」各有一个下拉，可选 `双通道` / `仅系统通知` / `仅页内提示` / `不通知`。判定失焦的条件是 `document.visibilityState === 'hidden'` 或 `!document.hasFocus()`，也就是标签页被切走、窗口被最小化或点到别处时，走「失焦时」那一路。
+>
+> **不再在会话里追加系统提示行**：提醒只走浏览器通知/页内 toast/提示音，完成投影是模型不可见的读模型，因此不会出现在后续对话上下文中，也不占输入 token 或改变 KV Cache。
 
 ### 后台会话全覆盖
 
-- 宿主为所有会话（含后台、未打开窗口的）维护「最近一条通知正文」的会话投影单元（key = `session-complete-notify`），推送正文跨会话一致，不依赖你恰好开着那个窗口。
-- 客户端从会话列表快照观测所有会话的 `running` 位，`true → false` 边沿即触发推送，与官方 sidebar 提醒同策略（首次观测只记录基线，已在 idle 的会话不补发）。
+- 宿主为所有会话（含后台、未打开窗口的）维护一个只读完成投影单元（key = `session-complete-notify`）：从已有的 `turn/start`、`assistant/message`、`turn/end`、`session/title` 折叠出结束原因、用时、单轮用量、错误摘要与标题快照，**不写入任何会话消息**。
+- 每次 `turn/end` 以事件序号 `seq` 作为一次性通知令牌；客户端订阅会话列表里的投影值，首次只建立基线，之后 `seq` 变化即触发推送。老宿主兼容路径仍支持 `running: true → false`，但新宿主不会重复弹。
+- 推送正文/标题/多语言模板在客户端按当前已保存设置渲染；`{cache}`、`{tps}` 读取官方 `tokenUsage`/`sessionStats` 投影，缺失时回退单轮用量估算。
 
 ### 提问即时提醒
 
@@ -105,12 +107,12 @@
 
 ### 工程质量
 
-- **只响应实时事件**：resume、replay 不重放旧通知，加载会话不刷屏。
-- **自免疫循环**：插件追加的消息类型（`user/message`）与自身监听目标（`turn/*`）不相交。
-- **零外部依赖**：宿主平面零裸 import，UserMessage 按 `dsh-llm` 的 `createUserMessage` 契约手工构造；纯逻辑层（`lib/core.js`）零依赖，可独立测试。
+- **只响应实时事件**：首次观测只记录投影基线，resume、replay 或加载历史不重放旧通知，不刷屏。
+- **不注入模型上下文**：宿主不再 `session.append('user/message')`，完成投影仅存在于读模型与通知链路；模型看不到提醒，也不会破坏历史/KV Cache。
+- **零外部 import**：宿主平面不裸导入 `@deepseek-ai/*`，运行时依赖通过 `createRequire` 从 profile 解析；纯逻辑层（`lib/core.js`）零依赖、可独立测试。
 - **Cordis effect 纪律**：重试定时器包装在 `ctx.effect()` 中并返回 `clearTimeout` disposer，注册随 fiber 卸载自动撤销，HMR 热重载安全。
 - **安装即挂载**：声明官方 `dsh.bundle` manifest，`dsh plugin add` 一条命令装完即用，无需手写 patch。
-- **零依赖自检**：`npm run selftest` 跑 `scripts/selftest.mjs`——宿主 schema 与 sanitize、客户端纯逻辑与接线、设置面板渲染冒烟、提示音播放链路、README × 5 一致性，全部为可执行断言，发布前必跑。
+- **零依赖自检**：`npm run selftest` 跑 `scripts/selftest.mjs`——宿主 schema/sanitize、完成投影纯折叠与 schema、无注入契约、客户端 seq 触发/去重/渲染、设置面板渲染冒烟、提示音播放链路、README × 5 一致性，全部为可执行断言，发布前必跑。
 
 ---
 
@@ -212,28 +214,28 @@ dsh plugin --profile web remove @telosmaylx/dsh-session-notify
 
 | 平面 | 自动释放的资源 |
 | --- | --- |
-| host | `session/event` 事件订阅、settings 命名空间、会话投影单元、设置注册重试定时器（`ctx.effect` 包装）；置卸载标志抑制已调度的微任务追加 |
-| client | 会话列表订阅、完成推送正文的轮询定时器、`window.__dsch_notify_debug` 调试钩子（按引用删除，防闭包泄漏）、页内 toast 容器 DOM |
+| host | settings 命名空间、会话投影单元（完成/提问/审批）、设置注册重试定时器（`ctx.effect` 包装）；宿主不订阅 `session/event` 写通知，也不追加任何消息 |
+| client | 会话列表订阅、旧宿主兼容路径的正文轮询定时器、`window.__dsch_notify_debug` 调试钩子（按引用删除，防闭包泄漏）、页内 toast 容器 DOM |
 
 ### 卸载后保留的数据
 
 - **设置配置**（语言、文案模板）留在 settings 文档，重装后自动恢复；
 - **自定义预设**存于浏览器 `localStorage`（`dsh-scn-custom-presets`），重装后仍在；
-- 历史会话中已追加的系统消息与 JSONL 日志**不会**被回滚（它们是会话数据的一部分，与官方侧边栏提示同语义）。
+- 新版本不写会话日志；旧版本历史会话里已追加的系统消息**不会**被自动删除或回滚。
 
 ---
 
 ## 快速开始
 
 1. 按上面任一方式安装并刷新页面。
-2. 发起任意一轮对话，等它结束 —— 右下角弹出 toast、浏览器弹系统通知、会话日志里出现可折叠的系统提示行。
+2. 发起任意一轮对话，等它结束 —— 右下角弹出 toast、浏览器弹系统通知（按你的聚焦/失焦通道设置），会话日志与模型上下文中不会多出提醒消息。
 3. 首次收到完成事件时，浏览器会请求通知权限（每页只问一次），允许后后续完成都有系统通知。
 4. 打开 **设置 → 插件 → 会话完成提醒**，切换语言、编辑文案模板、另存预设。保存后点「点击刷新」让宿主与客户端两侧重新读取，新配置即生效。
 
-刚装好时，会话日志里会出现这样一行可折叠提示：
+默认中文完成通知正文示例（由客户端按已保存设置渲染）：
 
 ```text
-会话「重构登录模块」已完成（用时 1 分 12 秒，消耗 1,240 输入 / 3,560 输出）。
+会话「重构登录模块」已完成，请点击查看。
 ```
 
 > 默认文案在「会话」后内嵌会话标题标签（`{title}`）；会话无标题时自动退回「会话已完成」。
@@ -255,7 +257,7 @@ dsh plugin --profile web remove @telosmaylx/dsh-session-notify
 | `max-tokens` | 达到输出 token 上限 | 提醒 |
 | `interrupted` | 中断（崩溃恢复后由持久化后端补写的孤儿轮次关闭标记） | 不提醒（可配置加入） |
 
-**子代理会话默认跳过**（`header.origin === 'subagent'` 或 `delegationDepth > 0`）—— 子代理由父会话编排，逐轮提醒是噪音；可在宿主配置关闭跳过。
+**子代理会话默认跳过**（`header.origin === 'subagent'` 或 `delegationDepth > 0`）—— 子代理由父会话编排，逐轮提醒是噪音；可在设置面板关闭 `skipSubagents` 跳过开关。
 
 **提问是独立通道，不走上面的白名单**：AI 调用 `ask_user_question` 等待你回答时（`tool/call` 事件）立即提醒，`tool/result` 返回后提醒失效。提问不写会话日志，只弹通知。
 
@@ -263,11 +265,14 @@ dsh plugin --profile web remove @telosmaylx/dsh-session-notify
 
 ### 推送正文从哪来
 
-客户端在会话列表观测到 `running: true → false` 边沿时推送，正文按以下优先级获取（最长轮询 6 秒，400ms 间隔）：
+**新链路（当前宿主）——纯事件投影，无上下文注入：**
 
-1. **宿主投影**（key = `session-complete-notify`）—— 每个会话都有，后台会话同样拿到全文；
-2. **会话事件窗口里的 notice 节点**（`kind=context` + `form=notice`）—— 正在查看的会话，落盘后立即可用；
-3. **降级** —— 「详情见会话内系统消息」+ 工作区信息（`cwd` 最后一段）。
+1. 宿主把每个会话的原生事件折叠为 wire 投影 `session-complete-notify`。其值为 `{ seq, turn, kind, startedAt, endedAt, usage, error, title, subagent }`；`seq` 是 `turn/end` 事件序号，初始值为 `-1`。
+2. 客户端订阅会话列表快照中的投影值：第一次看到某会话只记录 `seenNotices.set(sessionId, seq)` 基线；之后 `seq` 变化且 `>= 0` 即触发一次推送。无需等待 `running` 位，且同一 `seq` 重复快照、`running` 边沿都不会重复弹。
+3. 客户端按当前已保存设置渲染标题/正文/媒体标签；`title` 取投影内的标题快照，`{cache}`、`{tps}` 优先取官方 `tokenUsage`/`sessionStats` 投影。`{audio}`/`{image}`/`{icon}` 标签与按原因媒体同样由模板决定。
+4. 标题/正文/媒体交给 `notifyUser`，走 Web Notification 或页内 toast，并按需播放提示音。
+
+**老宿主兼容路径**（投影没有 `seq` 令牌，或投影尚未到达）：客户端仍观测 `running: true → false` 边沿，轮询旧版已渲染投影/事件窗口中的 notice 节点（最多 6 秒，400ms 间隔）；若新投影在等待期间到达则立即取消旧链路，避免重复。无可用正文时降级为工作区信息 +「会话已结束，请点击查看。」，不再承诺存在会话内系统消息。
 
 提问提醒的正文同样优先取宿主投影（key = `session-complete-notify-question`，宿主已渲染好标题与正文），老宿主无该投影时客户端自行拼接标题与 `{question}` 文本兜底。
 
@@ -275,7 +280,7 @@ dsh plugin --profile web remove @telosmaylx/dsh-session-notify
 
 ### 通知示例
 
-以下均由 `lib/core.js` 的 `buildNotice` 实际生成。默认文案统一为「会话「{title}」已xx，请点击查看。」句式（按结束原因差异用词；**不含用时与消耗**）：
+以下文案口径与 `lib/core.js` 的 `buildNotice` / `renderTitle` 一致（客户端 `COMPLETION_RENDER` 按相同规则渲染）。默认文案统一为「会话「{title}」已xx，请点击查看。」句式（按结束原因差异用词；**不含用时与消耗**）：
 
 简体中文默认文案：
 
@@ -373,7 +378,7 @@ Session "重构登录模块" completed (took 3m25s, used 1,240 in / 3,560 out).
 | `{question}` | **提问行的专属占位符**：发送时替换为 AI 的实际提问文本；与「＋ 插入信息」菜单联动（可直接选「提问」标签，手输 `{question}` 同样识别为胶囊），仅提问通道可用，其他原因行插了也会被替换为空（防字面量泄漏） | `要继续生成报告吗？` |
 | `{label}` | 已废弃 —— 渲染时自动剥除，旧模板仍兼容（插入菜单已移除该选项） | — |
 
-模板留空即使用内置默认文案（「会话「{title}」已xx，请点击查看。」句式，不含用时与消耗）。折叠行 `summary` 与正文同源（渲染结果截断至 120 字符）—— 只看折叠行的用户也能看到真实标题与用时、消耗。
+模板留空即使用内置默认文案（「会话「{title}」已xx，请点击查看。」句式，不含用时与消耗）。提醒仅由浏览器通知/页内 toast 呈现，不再生成会话内折叠提示行或 `summary`。
 
 ### 预设系统
 
@@ -404,37 +409,37 @@ Session "重构登录模块" completed (took 3m25s, used 1,240 in / 3,560 out).
 
 ## 工作原理
 
-插件分**宿主平面**（Node）与**客户端平面**（浏览器），中间靠会话日志（JSONL）与官方会话投影衔接：
+插件分**宿主平面**（Node）与**客户端平面**（浏览器），中间只靠官方会话投影的只读 wire 值衔接：
 
 ```text
 ┌─────────────────── 宿主平面（lib/index.js，Node）──────────────────┐
 │                                                                     │
-│  session/event 火线                                                 │
-│   ├─ turn/start        → tracker 起表（key: sessionId:turn）        │
+│  sessionProjections（纯同步折叠原生事件，模型不可见）               │
+│   ├─ turn/start        → active = { turn, startedAt, usage: null }  │
 │   ├─ assistant/message → 累加该轮 token 用量                        │
-│   ├─ tool/call         → ask_user_question？写提问投影（标题+正文） │
-│   └─ turn/end          → reason.kind ∈ reasons ？                   │
-│                            ├─ 子代理会话？跳过                       │
-│                            ├─ 读官方投影：cache / tps / title        │
-│                            ├─ 按语言+模板构建通知（summary ≤120 字） │
-│                            └─ queueMicrotask 追加系统消息            │
-│                                 （避开 append 重入窗口）             │
+│   ├─ session/title     → 更新标题快照                               │
+│   ├─ tool/call         → ask_user_question？更新提问投影            │
+│   └─ turn/end          → reason.kind ∈ reasons ？更新 notice        │
+│                            { seq(=event.seq), turn, kind,           │
+│                              startedAt, endedAt, usage, error,     │
+│                              title, subagent }                      │
+│                            （不调用 session.append；无模型上下文）  │
 │                                                                     │
 │  settings.register   → 官方「设置 → 插件」命名空间（失败退避重试）   │
-│  sessionProjections  → 注册投影单元（key=session-complete-notify）  │
-│                        + 提问投影（key=session-complete-notify-     │
-│                          question，等待回答期间持续推送）            │
+│  sessionProjections  → 完成投影 key=session-complete-notify (v4)    │
+│                        + 提问/审批投影（均无会话日志写入）           │
 └──────────────────────────────┬──────────────────────────────────────┘
-                               │ user/message (source: plugin, form: notice)
-                               ▼  JSONL 持久化 + 投影推送
+                               │ wire projection（seq 令牌 + 原始完成事实）
+                               ▼  列表快照 / 投影变更流（模型不可见）
 ┌─────────────────── 客户端平面（lib/client.js，浏览器）──────────────┐
 │                                                                     │
-│  会话列表订阅：running true → false 边沿 → pushCompletion            │
-│   ├─ 取正文：投影 → 事件窗口 notice → 降级（轮询 ≤6s）               │
+│  会话列表订阅：新完成投影 seq 变化（首次只建基线去重）               │
+│   ├─ COMPLETION_RENDER：当前设置 + 标题 + 官方缓存率/tok/s → 文案    │
+│   ├─ 媒体标签 → 按原因图片/图标/提示音（标签开关）                   │
 │   ├─ Web Notification（独立 tag，点击聚焦）                          │
 │   └─ 页内 toast（永远展示，≤3 条，10s 自动消失）                     │
-│  提问投影轮询（key=session-complete-notify-question）：              │
-│   有值 → 立即弹提醒（标题+正文），无值清空                            │
+│  老宿主无 seq → running true→false 兼容路径（新投影到达即取消）      │
+│  提问/审批投影同样直接驱动提醒，不写会话日志                         │
 │                                                                     │
 │  slots.inject('settings.plugin.item') → 设置卡片（预设/语言/模板）   │
 └─────────────────────────────────────────────────────────────────────┘
@@ -442,13 +447,14 @@ Session "重构登录模块" completed (took 3m25s, used 1,240 in / 3,560 out).
 
 ### 关键设计决策
 
-- **不重放**：只处理实时事件，resume、replay 不会补发历史通知。
-- **无自我循环**：插件追加 `user/message`，自身只监听 `turn/*`，事件类型不相交。
-- **零外部 import**：插件从仓库目录以 realpath 加载，`@deepseek-ai/*` 无法裸解析 —— 宿主平面用 `createRequire` 锚定 profile 共享依赖枢纽（`.dsh/profiles/node_modules`）取 `schemastery`（设置 schema）与 `zod`（投影 schema）；UserMessage 按 `dsh-llm` 契约手工构造（`id = crypto.randomUUID()`，deep-freeze 由 `session.append` 的 adopt 快照阶段完成）。
-- **append 重入规避**：`session/event` 观察者回调运行在 `turn/end` 那次 append 的发布边界之内（dsh-session 在 dispatch 前置 `entry.appending`、`finally` 复位），同步 append 会被拒绝 —— 因此推迟到 `queueMicrotask`（微任务在本次同步栈含 `finally` 复位之后才执行）。
+- **不重放**：投影重建只用于建立最新基线；客户端首次发现某会话/某 seq 不补弹，只对之后的新 `seq` 通知。
+- **不注入上下文**：完成通知不再写 `user/message` 或任何 surface 事件。投影只有读模型状态，模型工具、系统提示词、对话历史和 KV Cache 全部不受影响。
+- **纯折叠 + 客户端渲染**：`foldCompletionState` 只依赖事件与原生 `reasons` 白名单，返回纯 JSON；标题/正文/媒体按用户当前设置渲染，官方 `tokenUsage`/`sessionStats` 投影在宿主端维护、客户端列表快照可读。
+- **零外部 import**：插件从仓库目录以 realpath 加载，`@deepseek-ai/*` 无法裸解析 —— 宿主平面用 `createRequire` 锚定 profile 共享依赖枢纽（`.dsh/profiles/node_modules`）取 `schemastery`（设置 schema）与 `zod`（投影 schema），对依赖提升位置不同的 profile 自动回退。
 - **effect 纪律**：设置注册的退避重试定时器包装在 `ctx.effect()` 中并返回 `clearTimeout` disposer —— 插件在重试窗口内被卸载或热重载时定时器随 fiber 拆除，不会对已释放的 ctx 触发注册（极老环境无 `ctx.effect` API 时退化为裸定时器 + ctx 已拆除兜底捕获）。
-- **HMR 安全**：`core.js` 导入带 `?v=1` 缓存破坏（HMR 重载按 URL 键控）；设置注册遇到热重载竞态（duplicate）时自动退避重试（最多 8 次，间隔 `400ms × attempts`）。
-- **投影注册双轨**：优先 `ctx.root.get('sessionProjections')`（最靠近宿主根的一份），拿不到时回退注入实例；只注册进注入实例时客户端可能读不到投影单元，推送正文走降级路径 —— 属尽力而为，不影响会话内系统消息。
+- **HMR 安全**：`core.js` 导入带 `?v=2` 缓存破坏（HMR 重载按 URL 键控）；设置注册遇到热重载竞态（duplicate）时自动退避重试（最多 8 次，间隔 `400ms × attempts`）。
+- **投影注册双轨**：优先 `ctx.root.get('sessionProjections')`（最靠近宿主根的一份），拿不到时回退注入实例；只注册进注入实例时客户端可能读不到投影单元，新链路无数据时退化为旧版 running 边沿 + 通用文案（不会再写会话日志）。
+- **兼容旧投影**：完成投影 `stateVersion=4`，旧版已渲染值（无 `seq`）会被 viewSchema 拒绝并重新从日志折叠；客户端仍兼容旧宿主的值并在新投影到达时取消旧轮询，避免竞态重复通知。
 
 ---
 
@@ -457,18 +463,17 @@ Session "重构登录模块" completed (took 3m25s, used 1,240 in / 3,560 out).
 ```text
 dsh-session-notify/
 ├── lib/
-│   ├── index.js      # 宿主平面（Node）：session/event 订阅 → 系统消息落盘；
-│   │                 #   settings 命名空间注册（schemastery schema，退避重试）；
-│   │                 #   sessionProjections 投影单元（后台会话推送正文）
-│   ├── core.js       # 纯逻辑层（零依赖，可独立测试）：轮次计时与用量聚合、
+│   ├── index.js      # 宿主平面（Node）：settings 命名空间注册（schemastery schema，退避重试）；
+│   │                 #   sessionProjections 投影单元（完成载荷 seq / 提问 / 审批，无会话写入）
+│   ├── core.js       # 纯逻辑层（零依赖，可独立测试）：完成事件纯折叠（createCompletionState / foldCompletionState）、
 │   │                 #   5 语言文案表、时长/用量/缓存/速度格式化、
 │   │                 #   模板渲染（{title}{duration}{usage}{error}{cache}{tps}）、
 │   │                 #   提问正文构建（buildQuestionBody，{question} + 媒体剥除）
-│   └── client.js     # 浏览器平面：完成推送（系统通知 + toast）、
+│   └── client.js     # 浏览器平面：seq 投影渲染与完成推送（系统通知 + toast）、
 │                     #   设置卡片（Chip 模板编辑器 + 预设系统 + 实时预览）
 ├── scripts/
 │   ├── build.sh                # 零构建：仅 node --check 语法校验
-│   ├── selftest.mjs            # 零依赖自检（发布前必跑）：schema / 纯逻辑 / 渲染冒烟 / 播放链路 / README 一致性
+│   ├── selftest.mjs            # 零依赖自检（发布前必跑）：schema / 纯折叠与无注入契约 / seq 通知链路 / 渲染冒烟 / 播放链路 / README 一致性
 │   ├── verify-notice.mjs       # 校验会话日志落盘证据（zstd 多帧逐帧解压）
 │   ├── probe-client.mjs        # 探针：客户端装配
 │   ├── probe-client-e2e.mjs    # 探针：客户端端到端
@@ -515,9 +520,11 @@ node scripts/verify-notice.mjs <session.jsonl.zstd>
 
 | 入口 | 内容 |
 | --- | --- |
-| `~/.dsh/session-complete-notify.log` | 宿主诊断日志：设置注册、重试与失败、投影注册、追加失败堆栈 |
+| `~/.dsh/session-complete-notify.log` | 宿主诊断日志：设置注册、重试与失败、投影注册（新版本记录 `canonical-events, stateVersion=4`） |
 | 浏览器 console `[dsh-session-notify-client]` | 客户端日志：权限状态、通知展示、设置保存 |
-| `window.__dsch_notify_debug.readNotice(id)` | 手动读取指定会话的最新通知正文 |
+| `window.__dsch_notify_debug.renderCompletion(pv, session, official)` | 用当前已保存设置渲染一条原始完成载荷（返回 JSON：title/text/kind/tags） |
+| `window.__dsch_notify_debug.completionDebug()` | 查看各会话已完成投影 `seq`、已处理 `seenSeq` 与原始载荷 |
+| `window.__dsch_notify_debug.readNotice(id)` | 兼容旧宿主：读取旧版投影/事件窗口的通知正文 |
 | `window.__dsch_notify_debug.snapshotDebug(id)` | 会话尾部节点类型 + notice 数量 + 最近正文（前 200 字） |
 | `window.__dsch_notify_debug.alertAudio(action, src, volume, maxSeconds)` | 提示音探针：`play` / `stop` / `toggle` / `state`，返回当前播放音源（'' = 未播放） |
 
@@ -549,7 +556,14 @@ node scripts/verify-notice.mjs <session.jsonl.zstd>
 <details>
 <summary><b>后台会话（没打开窗口的）也会推送吗？</b></summary>
 
-会。客户端从会话列表快照观测所有会话的 `running` 边沿；正文优先取宿主投影 —— 宿主为所有会话（含后台）维护投影单元，因此推送正文跨会话一致。投影不可用时降级为事件窗口或工作区信息。
+会。宿主为所有会话（含后台）维护只读完成投影，客户端从会话列表快照观测 `seq` 变化并以当前设置渲染文案，因此跨会话一致；老宿主无 `seq` 时仍以 `running` 边沿兼容，投影不可用时降级为工作区信息。
+
+</details>
+
+<details>
+<summary><b>提醒会出现在会话记录里或进入模型上下文吗？</b></summary>
+
+不会。新版本只更新官方 session projection 的读模型，不写任何 `user/message`、`system/message` 或其他会话事件；模型请求派生历史中不会出现提醒文字，也不消耗输入 token 或改变 KV Cache。历史版本曾经写入的系统消息会原样留在旧会话日志中，不会自动删除。
 
 </details>
 
@@ -570,7 +584,7 @@ node scripts/verify-notice.mjs <session.jsonl.zstd>
 <details>
 <summary><b>通知正文里的错误信息太长、有换行怎么办？</b></summary>
 
-摘要行（折叠行）与错误详情都会单行化并截断：摘要 120 字符、模板 `{error}` 80 字符、默认文案的错误详情 40 字符，超长以省略号结尾。
+错误详情会单行化并截断：模板 `{error}` 最多 80 字符，默认文案的详情最多 40 字符，超长以省略号结尾。
 
 </details>
 

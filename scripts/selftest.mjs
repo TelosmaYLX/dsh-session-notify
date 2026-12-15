@@ -191,35 +191,95 @@ check('maxDuration 15 秒保留', sanitizeSettings({ maxDuration: 15 }).maxDurat
 check('maxDuration 负数回落默认 0', sanitizeSettings({ maxDuration: -3 }).maxDuration === 0)
 check('maxDuration 字符串/NaN 污染回落默认 0', sanitizeSettings({ maxDuration: '5' }).maxDuration === 0 && sanitizeSettings({ maxDuration: NaN }).maxDuration === 0)
 
-// ------------------------------------------------- 3. index.js mediaTagsOf
-group('3 index.js：mediaTagsOf（媒体标签下发）')
-const mtStart = hostSrc.indexOf('function mediaTagsOf(kind, templates)')
-const mtEnd = hostSrc.indexOf('\n}', mtStart) + 2
-const mediaTagsOf = new Function(`${hostSrc.slice(mtStart, mtEnd)}; return mediaTagsOf`)()
-check('模板含 {audio} → true', mediaTagsOf('completed', { completed: 'x{audio}' }).audio === true)
-check('模板不含 {audio} → false', mediaTagsOf('completed', { completed: 'x' }).audio === false)
-check('空模板（默认文案）→ 三项皆 false', (() => { const t = mediaTagsOf('completed', { completed: '' }); return !t.audio && !t.image && !t.icon })())
-check('{image}/{icon} 同时识别', (() => { const t = mediaTagsOf('error', { error: '{image}{icon}' }); return t.image && t.icon && !t.audio })())
-check('templates 缺失时安全（全 false）', (() => { const t = mediaTagsOf('completed', undefined); return !t.image && !t.icon && !t.audio })())
-check('宿主把 tags 写进 notice.source', /mediaTags: mediaTags \?\? \{\}/.test(hostSrc))
-check('投影 schema 含 tags、stateVersion=3', /tags: z\.record\(z\.boolean\(\)\)\.default\(\{\}\)/.test(hostSrc) && /stateVersion: 3,/.test(hostSrc))
-
-// ------------------------------------------- 3b. v4 生产者 source 契约
-group('3b index.js：v4 source.kind 契约（issue #4）')
+// ------------------------------------------- 3. core.js 完成投影纯折叠
+group('3 core.js：完成提醒纯投影（不写会话日志）')
 {
-  // 从源码里抠出投影 apply 的真实判定表达式求值，避免只做文本匹配而漏掉语义回归。
-  const condMatch = hostSrc.match(/if \((src\.kind[\s\S]*?)\) return state/)
-  if (!condMatch) throw new Error('未找到投影 source 判定表达式')
-  const accepts = new Function('src', 'PLUGIN_ID', `return !(${condMatch[1]})`)
-  const ID = 'dsh-session-notify'
-  check('写入端写生产者自有 kind（不再是老式 "plugin" 包装）', /kind: `plugin:\$\{PLUGIN_ID\}`/.test(hostSrc))
-  check('写入端保留 plugin 字段（UI 署名）', /kind: `plugin:\$\{PLUGIN_ID\}`,\s*\n\s*plugin: PLUGIN_ID,/.test(hostSrc))
-  check('投影认新式 kind（带 plugin 字段）', accepts({ kind: `plugin:${ID}`, plugin: ID }, ID) === true)
-  check('投影认迁移后形状（无 plugin 字段）', accepts({ kind: `plugin:${ID}`, form: 'notice' }, ID) === true)
-  check('投影仍认 V3 老式形状（宿主未迁移时）', accepts({ kind: 'plugin', plugin: ID }, ID) === true)
-  check('投影拒 v4 拒收的老式 "plugin" 裸包装（无 plugin 字段）', accepts({ kind: 'plugin' }, ID) === false)
-  check('投影拒别的插件', accepts({ kind: 'plugin:dsh-web-tools', plugin: 'dsh-web-tools' }, ID) === false)
-  check('投影拒非本插件的老式来源', accepts({ kind: 'plugin', plugin: 'dsh-layered-memory' }, ID) === false)
+  const reasons = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens'])
+  const initial = core.createCompletionState({ origin: 'user' })
+  check('初始完成投影 seq=-1、无 active、无 title', initial.notice.seq === -1 && initial.active === null && initial.title === '')
+  check('初始状态为纯 JSON', JSON.stringify(initial) === JSON.stringify(JSON.parse(JSON.stringify(initial))))
+
+  let st = core.foldCompletionState(initial, { type: 'session/title', time: 0, seq: 0, data: { title: '演示会话' } }, reasons)
+  check('session/title 折叠出标题快照', st.title === '演示会话')
+  const unrelated = { type: 'tool/result', seq: 1, time: 1, data: {} }
+  check('无关事件复用同一 state 引用（零下游发布）', core.foldCompletionState(st, unrelated, reasons) === st)
+  st = core.foldCompletionState(st, { type: 'turn/start', seq: 2, time: 1000, data: { turn: 1 } }, reasons)
+  st = core.foldCompletionState(st, { type: 'assistant/message', seq: 3, time: 2000, data: { turn: 1, usage: { inputTokens: 10, outputTokens: 20, cacheReadTokens: 5 } } }, reasons)
+  st = core.foldCompletionState(st, { type: 'assistant/message', seq: 4, time: 3000, data: { turn: 1, usage: { inputTokens: 15, outputTokens: 30, cacheReadTokens: 7 } } }, reasons)
+  st = core.foldCompletionState(st, { type: 'turn/end', seq: 5, time: 13000, data: { turn: 1, reason: { kind: 'completed' } } }, reasons)
+  check('turn/end 发布原始完成载荷（seq 作一次性令牌）',
+    st.notice.seq === 5 && st.notice.turn === 1 && st.notice.kind === 'completed' &&
+    st.notice.startedAt === 1000 && st.notice.endedAt === 13000 && st.active === null)
+  check('轮次 token 用量纯函数累加（输入/输出/缓存读）',
+    st.notice.usage?.inputTokens === 25 && st.notice.usage?.outputTokens === 50 && st.notice.usage?.cacheReadTokens === 12)
+  check('完成载荷携带结束时标题，不携带渲染后文案/媒体标签', st.notice.title === '演示会话' && !('text' in st.notice) && !('tags' in st.notice))
+  check('投影 wire 视图为纯 JSON', JSON.stringify(st.notice) === JSON.stringify(JSON.parse(JSON.stringify(st.notice))))
+
+  const filtered = core.foldCompletionState(
+    { ...initial, active: { turn: 2, startedAt: 20000, usage: null } },
+    { type: 'turn/end', seq: 9, time: 21000, data: { turn: 2, reason: { kind: 'error', error: { message: 'boom' } } } },
+    new Set(['completed']),
+  )
+  check('白名单外原因：notice 保持同引用且 active 被清理', filtered.notice === initial.notice && filtered.active === null)
+
+  const failed = core.foldCompletionState(
+    { ...initial, active: { turn: 3, startedAt: 30000, usage: null } },
+    { type: 'turn/end', seq: 12, time: 32000, data: { turn: 3, reason: { kind: 'error', error: { message: ' line1\nline2 ' } } } },
+    reasons,
+  )
+  check('error 原因保留单行错误摘要', failed.notice.kind === 'error' && failed.notice.error === 'line1 line2')
+  check('子代理 header 标记写入完成载荷', core.createCompletionState({ origin: 'subagent' }).subagent === true && core.createCompletionState({ delegationDepth: 1 }).subagent === true)
+}
+
+// ------------------------------------------- 3b. index.js 无上下文注入契约
+group('3b index.js：完成投影只读原生事件，不写 user/message')
+{
+  check('宿主源码不再调用 session.append', !/session\.append\s*\(/.test(hostSrc))
+  check('宿主源码不再监听 session/event 来驱动提醒', !/ctx\.on\('session\/event'/.test(hostSrc))
+  check('宿主源码不含 appendNotice / queueMicrotask 通知路径', !/appendNotice|queueMicrotask/.test(hostSrc))
+  check('完成投影 stateVersion=4，声明原生事件源', /stateVersion:\s*4\b/.test(hostSrc) && /source=canonical-events/.test(hostSrc))
+
+  let defs = {}
+  const registry = {
+    register(def) { defs[def.key] = def; return Promise.resolve({ dispose: async () => {} }) },
+    snapshot() { return { values: {} } },
+  }
+  const scope = { get: () => ({}), watch: () => () => {} }
+  const ctx = {
+    settings: { register: () => scope },
+    root: { get: (k) => (k === 'sessionProjections' ? registry : undefined) },
+    inject: (deps, cb) => { if (deps.includes('sessionProjections')) cb({ sessionProjections: registry }) },
+    on: () => () => {}, effect: () => () => {}, logger: { warn() {} },
+  }
+  let applied = false
+  try { hostModule.apply(ctx, {}); applied = true } catch { applied = false }
+  check('hostModule.apply 可装配完成/提问/审批三个投影', applied && !!defs['session-complete-notify'] && !!defs['session-complete-notify-question'] && !!defs['session-complete-notify-approval'])
+  const def = defs['session-complete-notify']
+  if (def) {
+    let state = def.init({ origin: 'user' })
+    let stateSchemaOk = false
+    try { def.stateSchema.parse(state); stateSchemaOk = true } catch { stateSchemaOk = false }
+    check('完成投影初始状态通过 stateSchema', stateSchemaOk)
+    const events = [
+      { type: 'session/title', seq: 0, time: 100, data: { title: '无注入' } },
+      { type: 'turn/start', seq: 1, time: 1000, data: { turn: 1 } },
+      { type: 'assistant/message', seq: 2, time: 2500, data: { turn: 1, usage: { inputTokens: 12, outputTokens: 34 } } },
+      { type: 'turn/end', seq: 7, time: 11000, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    for (const event of events) state = def.apply(state, event)
+    const view = def.wire.view(state)
+    let wireOk = false
+    try { def.wire.viewSchema.parse(view); wireOk = true } catch { wireOk = false }
+    check('完成投影 wire 视图通过 viewSchema', wireOk)
+    check('完成投影 wire 视图是原始事实（seq/kind/usage/title），不是系统消息',
+      view.seq === 7 && view.kind === 'completed' && view.title === '无注入' && view.usage?.outputTokens === 34 && typeof view.text === 'undefined')
+    check('旧宿主 schema 校验的是 wire 视图', def.schema === def.wire.viewSchema)
+    let badRejected = false
+    try { def.wire.viewSchema.parse({ kind: 'completed', text: 'old' }) } catch { badRejected = true }
+    check('旧版已渲染投影形状会被新 viewSchema 拒绝（强制升级）', badRejected)
+  } else {
+    check('完成投影已注册', false)
+  }
 }
 
 // ------------------------------------- 3c. 客户端设置服务名契约（0.2.0）
@@ -820,11 +880,18 @@ function loadClient() {
   }
   class FakeAudio { constructor(src) { this.src = src; this.volume = 1 } play() { return Promise.resolve() } pause() {} }
   const toasts = []
-  const rootEl = { children: [], setAttribute() {}, appendChild(el) { toasts.push('toast'); rootEl.children.push(el) }, remove() {}, style: {} }
+  const toastEls = []
+  const rootEl = { children: [], setAttribute() {}, appendChild(el) { toasts.push('toast'); el.parent = rootEl; rootEl.children.push(el); toastEls.push(el) }, remove() {}, style: {} }
   Object.defineProperty(rootEl, 'firstChild', { get: () => rootEl.children[0] || null })
+  const makeEl = () => ({
+    style: {}, children: [], parent: null, setAttribute() {},
+    appendChild(child) { child.parent = this; this.children.push(child); return child },
+    remove() { if (this.parent) { const i = this.parent.children.indexOf(this); if (i >= 0) this.parent.children.splice(i, 1); this.parent = null } },
+    addEventListener() {}, textContent: '', firstChild: null,
+  })
   const doc = {
     querySelector: () => rootEl,
-    createElement: () => ({ style: {}, children: [], setAttribute() {}, appendChild() {}, remove() {}, addEventListener() {}, textContent: '', firstChild: null }),
+    createElement: makeEl,
     body: { appendChild() {} }, head: { appendChild() {} }, documentElement: { appendChild() {} },
   }
   const factoryStart = clientSrc.indexOf('factory: (require) => {') + 'factory: (require) => {'.length
@@ -844,17 +911,22 @@ function loadClient() {
     FakeAudio,
     undefined,
   )
-  return { mod, plays, stops, ramps, toasts, win, decode: () => decodeCalls, decodedLens: () => decodedLens.slice() }
+  return { mod, plays, stops, ramps, toasts, toastEls, win, decode: () => decodeCalls, decodedLens: () => decodedLens.slice() }
 }
 const AUDIO = 'data:audio/wav;base64,UklGRg==' // 解码后 4 字节
 const GLOBAL_AUDIO = 'data:audio/wav;base64,UklGRgAA' // 解码后 5 字节（与 AUDIO 区分，用于断言播放源）
-function runCompletion({ audio, template, volume, maxDuration, pushMode, tags, globalAudio }) {
+function completionPV(seq, extra) {
+  return Object.assign({
+    seq, turn: 1, kind: 'completed', startedAt: 0, endedAt: 12000,
+    usage: { inputTokens: 10, outputTokens: 20 }, error: '', title: 'Demo', subagent: false,
+  }, extra || {})
+}
+function runCompletion({ audio, template, volume, maxDuration, pushMode, globalAudio }) {
   const h = loadClient()
+  const pv = completionPV(-1)
   const session = {
     id: 'sess-1', displayTitle: 'Demo', running: false, cwd: 'F:\\tmp', origin: 'user',
-    projectionValues: {
-      'session-complete-notify': Object.assign({ kind: 'completed', text: '会话已完成。', title: '任务已完成' }, tags ? { tags } : {}),
-    },
+    projectionValues: { 'session-complete-notify': pv },
   }
   const snapshot = { byId: { 'sess-1': session } }
   let listener = null
@@ -871,6 +943,7 @@ function runCompletion({ audio, template, volume, maxDuration, pushMode, tags, g
   })
   listener() // 基线
   session.running = true; listener()
+  Object.assign(pv, completionPV(10)) // turn/end 投影发布（seq 变化）→ 触发新链路
   session.running = false; listener()
   return h
 }
@@ -918,7 +991,8 @@ const TAG_YES = { image: false, icon: false, audio: true }
 
   // 解码缓存：连续两次完成只解码一次
   const h2 = loadClient()
-  const session = { id: 's1', displayTitle: 'D', running: false, cwd: 'F:\\tmp', origin: 'user', projectionValues: { 'session-complete-notify': { kind: 'completed', text: 'x', title: 't', tags: TAG_YES } } }
+  const pv = completionPV(-1, { title: 'D', startedAt: 0, endedAt: 12000 })
+  const session = { id: 's1', displayTitle: 'D', running: false, cwd: 'F:\\tmp', origin: 'user', projectionValues: { 'session-complete-notify': pv } }
   const snapshot = { byId: { s1: session } }
   let listener = null
   const value = {
@@ -932,9 +1006,149 @@ const TAG_YES = { image: false, icon: false, audio: true }
     slots: { inject() {}, register() {} }, get: (k) => (k === "webUiSettings" || k === "settingsScope" ? { bind: () => ({ getSnapshot: () => ({ status: "ready", value }), subscribe: () => () => {}, get: () => value, set: () => Promise.resolve() }) } : undefined), on: () => () => {}, effect: (fn) => { void fn },
   })
   listener()
-  for (let i = 0; i < 2; i++) { session.running = true; listener(); session.running = false; listener() }
+  for (let i = 0; i < 2; i++) {
+    session.running = true; listener()
+    Object.assign(pv, completionPV(20 + i, { title: 'D' }))
+    session.running = false; listener()
+  }
   check('两次完成共播放两次', h2.plays.length === 2, JSON.stringify(h2.plays))
   check('只解码一次（命中缓存）', h2.decode() === 1, String(h2.decode()))
+}
+
+// ------------------------------------------- 7c. seq 投影驱动（无上下文注入）
+group('7c 完成通知新链路：seq 投影触发 / 客户端渲染 / 去重与兼容')
+function mountProjectedClient(settings, opts = {}) {
+  const h = loadClient()
+  const pv = Object.assign(completionPV(-1), opts.initialPV || {})
+  const session = {
+    id: 'sess-1', displayTitle: 'Demo', title: 'Demo', running: true, cwd: 'F:\\tmp',
+    origin: opts.origin || 'user', projectionValues: { 'session-complete-notify': pv },
+  }
+  const snapshot = {
+    byId: { 'sess-1': session },
+    projectionsBySession: opts.fullProjections
+      ? { 'sess-1': { values: opts.fullProjections, state: 'ready', error: null } }
+      : {},
+  }
+  let listener = null
+  const value = Object.assign({
+    language: 'zh', templates: { completed: '', error: '', aborted: '', blocked: '', 'max-tokens': '', question: '' },
+    titleTemplate: '', titleTemplates: { completed: '', error: '', aborted: '', blocked: '', 'max-tokens': '', question: '' },
+    pushModeBlur: opts.pushMode || 'toast', pushModeFocus: opts.pushMode || 'toast',
+    skipSubagents: opts.skipSubagents === undefined ? true : opts.skipSubagents,
+    images: {}, icons: {}, imagePreviews: {}, iconPreviews: {}, audios: {}, globalAudio: '', volume: 0.6, maxDuration: 0,
+  }, settings || {})
+  const scope = { getSnapshot: () => ({ status: 'ready', value }), subscribe: () => () => {}, get: () => value, set: () => Promise.resolve() }
+  h.mod.apply({
+    sessions: { list: { getSnapshot: () => snapshot, subscribe: (fn) => { listener = fn; return () => {} }, binding: () => null } },
+    settingsScope: { bind: () => scope }, slots: { inject() {}, register() {} },
+    get: (k) => (k === 'webUiSettings' || k === 'settingsScope' ? { bind: () => scope } : undefined),
+    on: () => () => {}, effect: (fn) => { void fn },
+  })
+  listener() // 首次仅建立基线
+  return { h, pv, session, snapshot, value, fire: () => listener(), lastToast: () => h.toastEls.length ? { title: h.toastEls[h.toastEls.length - 1].children[0].textContent, body: h.toastEls[h.toastEls.length - 1].children[1].textContent } : null }
+}
+{
+  // 默认中文文案：完全由客户端按当前设置渲染；seq 变化即推送，且 running 边沿不重复弹。
+  let c = mountProjectedClient({})
+  check('基线（seq=-1）不弹历史提醒', c.h.toasts.length === 0)
+  Object.assign(c.pv, completionPV(51, { startedAt: 1000, endedAt: 13000, usage: { inputTokens: 1240, outputTokens: 3560 }, title: 'Demo' }))
+  c.fire()
+  check('seq 变化触发一次页内提醒（不等 running 边沿）', c.h.toasts.length === 1, String(c.h.toasts.length))
+  check('默认标题 = 任务已完成', c.lastToast()?.title === '任务已完成', JSON.stringify(c.lastToast()))
+  check('默认中文正文含会话标题（客户端渲染）', c.lastToast()?.body === '会话「Demo」已完成，请点击查看。', c.lastToast()?.body)
+  c.fire()
+  check('同一 seq 重复快照不重复推送', c.h.toasts.length === 1)
+  c.session.running = false; c.fire()
+  c.session.running = true; c.fire()
+  check('新投影路径下 running true→false 不再走旧链路重复弹', c.h.toasts.length === 1)
+  Object.assign(c.pv, completionPV(52, { startedAt: 1000, endedAt: 13000, usage: { inputTokens: 1240, outputTokens: 3560 }, title: 'Demo' }))
+  c.fire()
+  check('第二轮完成即便文案相同也因新 seq 再次提醒', c.h.toasts.length === 2)
+
+  // 页面加载时已带历史完成（seq>0）：首次仅建基线、不补弹。
+  c = mountProjectedClient({}, { initialPV: completionPV(40, { title: 'Old' }) })
+  check('首次观测到已存在的历史完成 seq：只建基线不补弹', c.h.toasts.length === 0)
+  Object.assign(c.pv, completionPV(41, { title: 'New' })); c.fire()
+  check('历史基线之后的新 seq 正常提醒', c.h.toasts.length === 1)
+
+  // 官方投影口径 + 自定义标题/正文 + {audio} 媒体开关。
+  const official = {
+    title: 'Demo',
+    tokenUsage: { uncachedInputTokens: 1000, cacheReadTokens: 9000, cacheWriteTokens: 0, outputTokens: 50 },
+    sessionStats: { decodeTokens: 2000, decodeMs: 10000 },
+  }
+  const custom = {
+    language: 'en',
+    titleTemplates: { completed: '{title}: {duration} / {cache} / {tps}' },
+    templates: { completed: '{title}|{duration}|{usage}|{error}|{cache}|{tps}|{audio}' },
+    audios: { completed: AUDIO },
+  }
+  c = mountProjectedClient(custom, { fullProjections: official })
+  Object.assign(c.pv, completionPV(71, { startedAt: 1000, endedAt: 13000, usage: { inputTokens: 1000, outputTokens: 2000 }, title: 'Demo' }))
+  c.fire()
+  check('自定义标题替换会话标题/用时/官方缓存率/官方 tok/s',
+    c.lastToast()?.title === 'Demo: 12s / 90% / 200 tok/s', JSON.stringify(c.lastToast()))
+  check('自定义正文替换全部占位符并剥除 {audio} 开关',
+    c.lastToast()?.body === 'Demo|12s|1,000 in / 2,000 out|none|90%|200 tok/s|', c.lastToast()?.body)
+  check('模板含 {audio} → 自定义提示音播放一次', c.h.plays.length === 1, JSON.stringify(c.h.plays))
+
+  // 官方投影缺席：从单轮用量/用时回退计算缓存率与 tok/s，不崩。
+  c = mountProjectedClient(custom)
+  Object.assign(c.pv, completionPV(72, { startedAt: 1000, endedAt: 13000, usage: { inputTokens: 1000, outputTokens: 2000 }, title: 'Demo' }))
+  c.fire()
+  check('无官方投影时回退单轮用量估算', c.h.toasts.length === 1 && c.lastToast()?.body === 'Demo|12s|1,000 in / 2,000 out|none|0%|167 tok/s|', c.lastToast()?.body)
+
+  // error 错误摘要 + 中文模板。
+  c = mountProjectedClient({ templates: { error: '失败：{error}' } })
+  Object.assign(c.pv, completionPV(73, { kind: 'error', startedAt: 1000, endedAt: 3000, usage: null, error: 'connection timeout', title: 'Demo' }))
+  c.fire()
+  check('error 原因使用 error 模板并带错误摘要', c.lastToast()?.body === '失败：connection timeout' && c.lastToast()?.title === '任务出错', JSON.stringify(c.lastToast()))
+
+  // 多语言/多原因渲染与宿主 core 同口径（共用文案表与模板算法）。
+  for (const lang of ['zh', 'zh-tw', 'en', 'ja', 'ko']) {
+    c = mountProjectedClient({ language: lang }, { fullProjections: official })
+    let ok = true
+    let detail = ''
+    let seq = 100
+    for (const kind of ['completed', 'aborted', 'blocked', 'error', 'max-tokens']) {
+      const error = kind === 'error' ? 'connection timeout' : ''
+      const usage = { inputTokens: 1000, outputTokens: 2000 }
+      Object.assign(c.pv, completionPV(seq++, { kind, startedAt: 1000, endedAt: 13000, usage, error, title: 'Demo' }))
+      c.fire()
+      const info = { startedAt: 1000, endedAt: 13000, usage, includeDuration: true, includeUsage: true, cacheValue: core.officialCacheRate(official.tokenUsage), tpsValue: core.officialTps(official.sessionStats), titleValue: 'Demo' }
+      const expectedBody = core.buildNotice(kind, { error: { message: error } }, info, { language: lang, templates: c.value.templates })
+      const expectedTitle = core.renderTitle(kind, { language: lang, titleTemplate: '', titleTemplates: c.value.titleTemplates, duration: expectedBody.duration, usage: expectedBody.usage, error: expectedBody.error, cache: expectedBody.cache, tps: expectedBody.tps }, 'Demo')
+      const got = c.lastToast()
+      if (!got || got.title !== expectedTitle || got.body !== expectedBody.text) { ok = false; detail = `${kind}: got=${JSON.stringify(got)} want=${JSON.stringify({ title: expectedTitle, body: expectedBody.text })}`; break }
+    }
+    check(`${lang}：5 种完成原因的标题/正文与 core 渲染完全一致`, ok, detail)
+  }
+
+  // 子代理跳过（默认开；可在设置关闭）；投影仍推进 seq，关闭后下一轮可弹。
+  c = mountProjectedClient({}, { initialPV: completionPV(-1, { subagent: true }) })
+  Object.assign(c.pv, completionPV(200, { subagent: true, title: 'Child' })); c.fire()
+  check('子代理完成默认跳过（即使有新 seq）', c.h.toasts.length === 0)
+  c = mountProjectedClient({ skipSubagents: false }, { initialPV: completionPV(-1, { subagent: true }) })
+  Object.assign(c.pv, completionPV(201, { subagent: true, title: 'Child' })); c.fire()
+  check('skipSubagents=false 时子代理照常提醒', c.h.toasts.length === 1)
+
+  // 不通知时机：不弹也不播；该 seq 已消费，不因之后切换通道而补弹旧完成。
+  c = mountProjectedClient({}, { pushMode: 'off' })
+  Object.assign(c.pv, completionPV(300, { title: 'Muted' })); c.fire()
+  check('pushMode=off：无 toast、无提示音', c.h.toasts.length === 0 && c.h.plays.length === 0)
+  c.value.pushModeBlur = 'toast'; c.value.pushModeFocus = 'toast'; c.fire()
+  check('off 期间完成不被记为待补发（同 seq 切回双通道后不回放）', c.h.toasts.length === 0)
+  Object.assign(c.pv, completionPV(301, { title: 'Next' })); c.fire()
+  check('切回提醒通道后的新完成正常触发', c.h.toasts.length === 1)
+
+  // debugHook.renderCompletion 可用（供运行期排障/探针）。
+  const dbg = c.h.win.__dsch_notify_debug
+  check('调试钩子暴露 renderCompletion / completionDebug', !!dbg && typeof dbg.renderCompletion === 'function' && typeof dbg.completionDebug === 'function')
+  if (dbg) {
+    const rendered = JSON.parse(dbg.renderCompletion(completionPV(9, { title: 'Demo' }), { displayTitle: 'Demo' }, official))
+    check('debug renderCompletion 返回结构化标题/正文/媒体标签', rendered.title === '任务已完成' && rendered.text.includes('Demo') && rendered.tags && rendered.tags.audio === false)
+  }
 }
 
 // ------------------------------------------- 7b. 试听开关 + 最长播放时长淡出

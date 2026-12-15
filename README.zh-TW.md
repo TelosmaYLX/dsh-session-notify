@@ -13,7 +13,7 @@
 [![DSH](https://img.shields.io/badge/DSH-Web%20Profile-4D6BFE)](https://www.npmjs.com/package/@telosmaylx/dsh-session-notify)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/TelosmaYLX/dsh-session-notify/pulls)
 
-每輪對話結束時，把「已完成 / 出錯 / 被阻塞 / 達到上限」連同用時、token 消耗寫入會話日誌，並推送瀏覽器系統通知與頁內 toast（**視窗失焦 / 聚焦可分別指定通道，兩路都含「不通知」**）；**AI 向你提問、請求審批時同樣立即彈窗提醒**，不必守著會話頁面。內建 5 種語言、4 套風格預設（顏文字 / 艾露貓 / 貓娘 / DeepSeek 娘）、視覺化文案模板編輯器、自訂預設庫，快取命中率與生成速度取自官方投影，與狀態列同口徑。
+每輪對話結束時，從宿主原生事件派生「已完成 / 出錯 / 被阻塞 / 達到上限」的完成狀態，連同用時、token 消耗推送瀏覽器系統通知與頁內 toast（**視窗失焦 / 聚焦可分別指定通道，兩路都含「不通知」**）；**不寫入會話日誌、不注入模型上下文**。**AI 向你提問、請求審批時同樣立即彈窗提醒**，不必守著會話頁面。內建 5 種語言、4 套風格預設（顏文字 / 艾露貓 / 貓娘 / DeepSeek 娘）、視覺化文案模板編輯器、自訂預設庫，快取命中率與生成速度取自官方投影，與狀態列同口徑。
 
 </div>
 
@@ -60,21 +60,23 @@
 
 </div>
 
-### 三通道提醒，一條不漏
+### 雙通道提醒，一條不漏
 
 | 通道 | 形式 | 說明 |
 | --- | --- | --- |
-| 會話內系統訊息 | 可收合的提示列 | 每輪結束把結束原因與用時、消耗作為外掛來源的系統訊息附加進會話日誌，隨 JSONL 寫入磁碟，還原或重播會話後依然可見。 |
 | 瀏覽器系統通知 | Web Notification | 原生彈出視窗。每次完成事件使用獨立 `tag`（`dsh-session-notify:<timestamp>`），不會與前一次互相取代，也不會被收合成一個分組項目；點擊通知聚焦回視窗。 |
 | 頁內 toast | 右下角浮動彈出視窗 | 永遠顯示的保底通道：系統通知被平台靜默、權限拒絕或環境不支援時仍有可見回饋。同畫面最多 3 條（超出移除最舊），10 秒自動消失，點擊關閉。 |
 
 > [!NOTE]
-> 後兩條通道**按視窗聚焦狀態分流**：設定面板中「失焦時」「聚焦時」各有一個下拉，可選 `雙通道` / `僅系統通知` / `僅頁內提示` / `不通知`。判定失焦的條件是 `document.visibilityState === 'hidden'` 或 `!document.hasFocus()`，也就是分頁被切走、視窗被最小化或點到別處時，走「失焦時」那一路。
+> 兩條通道**按視窗聚焦狀態分流**：設定面板中「失焦時」「聚焦時」各有一個下拉，可選 `雙通道` / `僅系統通知` / `僅頁內提示` / `不通知`。判定失焦的條件是 `document.visibilityState === 'hidden'` 或 `!document.hasFocus()`，也就是分頁被切走、視窗被最小化或點到別處時，走「失焦時」那一路。
+>
+> **不再於會話中附加系統提示列**：完成投影是模型不可見的唯讀模型，只更新通知讀模型；不進入後續模型上下文，不消耗輸入 token，也不改變 KV Cache。
 
 ### 背景會話全覆蓋
 
-- 宿主為所有會話（含背景、未開啟視窗的）維護「最近一則通知內文」的會話投影單元（key = `session-complete-notify`），推送內文跨會話一致，不依賴你剛好開著那個視窗。
-- 用戶端從會話清單快照觀測所有會話的 `running` 位元，`true → false` 邊緣即觸發推送，與官方 sidebar 提醒同策略（首次觀測只記錄基線，已在 idle 的會話不補發）。
+- 宿主為所有會話（含背景、未開啟視窗的）維護唯讀完成投影（key = `session-complete-notify`）：從既有的 `turn/start`、`assistant/message`、`turn/end`、`session/title` 事件折疊原始完成事實，**不寫入任何會話訊息**。
+- 每次 `turn/end` 以事件序號 `seq` 作一次性通知令牌；用戶端首次只建立基線，之後 `seq` 變化才推送，重複快照或 `running` 邊緣都不會重複彈。
+- 標題/內文/媒體標籤由用戶端按目前儲存的設定渲染；`{cache}` / `{tps}` 取自官方 `tokenUsage` / `sessionStats` 投影，缺席時回退到單輪用量估算。
 
 ### 提問即時提醒
 
@@ -105,12 +107,12 @@
 
 ### 工程品質
 
-- **只回應即時事件**：resume、replay 不重播舊通知，載入會話不洗版。
-- **自免疫迴圈**：外掛附加的訊息類型（`user/message`）與自身監聽目標（`turn/*`）不相交。
-- **零外部依賴**：宿主平面零裸 import，UserMessage 按 `dsh-llm` 的 `createUserMessage` 契約手工構造；純邏輯層（`lib/core.js`）零依賴，可獨立測試。
+- **只回應即時事件**：首次觀測只記錄投影基線；resume、replay、載入歷史不重播舊通知。
+- **不注入模型上下文**：宿主不再呼叫 `session.append('user/message')`，完成投影只存在於讀模型與通知鏈路，模型看不到提醒，也不影響歷史或 KV Cache。
+- **零外部 import**：宿主平面不裸匯入 `@deepseek-ai/*`，執行期依賴透過 `createRequire` 從 profile 解析；純邏輯層（`lib/core.js`）零依賴，可獨立測試。
 - **Cordis effect 紀律**：重試計時器包裝在 `ctx.effect()` 中並回傳 `clearTimeout` disposer，註冊隨 fiber 卸載自動撤銷，HMR 熱重載安全。
 - **安裝即掛載**：宣告官方 `dsh.bundle` manifest，`dsh plugin add` 一條指令裝完即用，無需手寫 patch。
-- **零依賴自檢**：`npm run selftest` 跑 `scripts/selftest.mjs`——宿主 schema 與 sanitize、用戶端純邏輯與接線、設定面板渲染冒煙、提示音播放鏈路、README × 5 一致性，全部為可執行斷言，發布前必跑。
+- **零依賴自檢**：`npm run selftest` 跑 `scripts/selftest.mjs`——宿主 schema/sanitize、投影純折疊/schema/無注入契約、用戶端 seq 觸發/去重/渲染、設定面板渲染冒煙、提示音播放鏈路、README × 5 一致性，全部為可執行斷言，發布前必跑。
 
 ---
 

@@ -69,6 +69,7 @@
   },
   "scripts": {
     "build": "bash scripts/build.sh || node --check lib/index.js && node --check lib/core.js && node --check lib/client.js",
+    "test": "node scripts/selftest.mjs",
     "selftest": "node --check lib/index.js && node --check lib/core.js && node --check lib/client.js && node scripts/selftest.mjs",
     "prepublishOnly": "node --check lib/index.js && node --check lib/core.js && node --check lib/client.js"
   }
