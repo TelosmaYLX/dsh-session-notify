@@ -845,7 +845,7 @@ group('6c 保存只写变化字段')
 }
 // ------------------------------------------------------------ 7. 播放链路
 group('7 完成推送：提示音播放链路')
-function loadClient() {
+function loadClient(timers = globalThis) {
   const plays = []
   const stops = []
   const ramps = [] // 增益自动化：{ type: 'set'|'ramp', value, at }
@@ -896,7 +896,7 @@ function loadClient() {
   }
   const factoryStart = clientSrc.indexOf('factory: (require) => {') + 'factory: (require) => {'.length
   const factoryBody = clientSrc.slice(factoryStart, clientSrc.lastIndexOf('\n    return module.exports'))
-  const loader = new Function('window', 'require', 'console', 'document', 'requestAnimationFrame', 'Audio', 'Notification', `
+  const loader = new Function('window', 'require', 'console', 'document', 'requestAnimationFrame', 'Audio', 'Notification', 'setTimeout', 'clearTimeout', `
     var module = { exports: {} };
     var exports = module.exports;
     ${factoryBody}
@@ -910,6 +910,7 @@ function loadClient() {
     doc, (fn) => fn(),
     FakeAudio,
     undefined,
+    timers.setTimeout, timers.clearTimeout,
   )
   return { mod, plays, stops, ramps, toasts, toastEls, win, decode: () => decodeCalls, decodedLens: () => decodedLens.slice() }
 }
@@ -1018,7 +1019,7 @@ const TAG_YES = { image: false, icon: false, audio: true }
 // ------------------------------------------- 7c. seq 投影驱动（无上下文注入）
 group('7c 完成通知新链路：seq 投影触发 / 客户端渲染 / 去重与兼容')
 function mountProjectedClient(settings, opts = {}) {
-  const h = loadClient()
+  const h = loadClient(opts.timers)
   const pv = Object.assign(completionPV(-1), opts.initialPV || {})
   const session = {
     id: 'sess-1', displayTitle: 'Demo', title: 'Demo', running: true, cwd: 'F:\\tmp',
@@ -1047,6 +1048,33 @@ function mountProjectedClient(settings, opts = {}) {
   })
   listener() // 首次仅建立基线
   return { h, pv, session, snapshot, value, fire: () => listener(), lastToast: () => h.toastEls.length ? { title: h.toastEls[h.toastEls.length - 1].children[0].textContent, body: h.toastEls[h.toastEls.length - 1].children[1].textContent } : null }
+}
+{
+  const retries = new Set()
+  const client = mountProjectedClient({}, { timers: {
+    setTimeout(fn, ms) { if (ms === 400) retries.add(fn); return fn },
+    clearTimeout(fn) { retries.delete(fn) },
+  } })
+  const addSession = id => (client.snapshot.byId[id] = { id, running: true, projectionValues: {} })
+  const a = addSession('a'), b = addSession('b'), d = addSession('d')
+  const key = 'session-complete-notify'
+  client.fire()
+  a.running = b.running = d.running = false
+  a.projectionValues[key] = completionPV(51)
+  client.fire()
+  check('首次完成投影与结束边沿同时到达时提醒', client.h.toasts.length === 1)
+  for (const seq of [49, -1, 51]) {
+    a.projectionValues[key] = completionPV(seq)
+    client.fire()
+  }
+  check('快照回退再恢复不重放旧完成', client.h.toasts.length === 1)
+  b.projectionValues[key] = completionPV(52)
+  client.fire()
+  check('轮询期间迟到的首次完成投影仍提醒', client.h.toasts.length === 2)
+  check('只取消已收到投影的会话轮询', retries.size === 1)
+  d.projectionValues[key] = { text: 'legacy' }
+  for (const retry of [...retries]) retry()
+  check('其他会话旧版正文仍能送达', client.h.toasts.length === 3 && client.lastToast()?.body === 'legacy')
 }
 {
   // 默认中文文案：完全由客户端按当前设置渲染；seq 变化即推送，且 running 边沿不重复弹。

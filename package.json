@@ -1,7 +1,7 @@
 {
   "name": "@telosmaylx/dsh-session-notify",
-  "version": "0.1.23",
-  "description": "DSH session completion notifier: appends a plugin system message to the session log on turn/end and pushes browser notifications (Web Notification + toast) with custom per-reason image/icon/alert-sound, plus a fully customizable official settings panel (presets, 5-language templates, cache-hit rate & tok/s from official projections).",
+  "version": "0.1.24",
+  "description": "DSH session completion notifier: derives completion alerts from session events without writing to the session log and pushes browser notifications (Web Notification + toast) with custom per-reason image/icon/alert-sound, plus a fully customizable official settings panel (presets, 5-language templates, cache-hit rate & tok/s from official projections).",
   "private": false,
   "type": "module",
   "main": "./lib/index.js",
